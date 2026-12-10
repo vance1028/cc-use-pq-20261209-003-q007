@@ -4,6 +4,7 @@ import { ObjectStore, CAPTURE_LIMIT, REPORT_LIMIT, requireDigest } from './objec
 import { analyzeCapture, JSON_LIMIT, parseDocument } from '../screening/analyze.js';
 
 const RECEIPT_LIMIT = 16 * 1024;
+export { RECEIPT_LIMIT };
 const ROLES = ['capture', 'symbols', 'schedule', 'report'];
 const LIMITS = {
   capture: CAPTURE_LIMIT, symbols: JSON_LIMIT, schedule: JSON_LIMIT, report: REPORT_LIMIT

@@ -20,6 +20,9 @@ mkdir -p work
 node bin/projection.js capture --out work/matinee.lux --profile incident
 node bin/projection.js analyze --capture work/matinee.lux --symbols fixtures/symbols.json --schedule fixtures/schedule.json
 node bin/projection.js ingest --archive work/archive --capture work/matinee.lux --symbols fixtures/symbols.json --schedule fixtures/schedule.json
+# 按授权场次生成自包含证据包并离线复验（见下文“授权场次证据包”）
+node bin/projection.js pack --archive work/archive --id <receipt-id> --scope work/scope.json --out work/pkg
+node bin/projection.js verify-package --package work/pkg
 ```
 
 样本计划、设备及符号均为合成数据。训练控制器在运行时写出实际记录。可选场景为中断、正常播映或采集受损，三者分别使用 `incident`、`clear`、`incomplete`。采集写入使用独占路径，每次应提供一个新文件名。
@@ -68,3 +71,72 @@ node bin/projection.js ingest --archive work/archive --capture work/matinee.lux 
 档案分别按 SHA-256 保存各原始文件及可重复计算的报告。凭据指定四个对象和分析版本。重复受理相同的字节返回同一凭据 ID。只有引用对象落盘后才提交凭据。失败受理可能留下未被引用的对象，写入尚未完成的暂存件无法作为凭据读取。使用支持硬链接的本地文件系统。
 
 `inspect` 校验凭据和已保存的报告。`replay` 还会逐一校验输入对象的摘要与长度，并核对重新计算的报告字节。用档案检查事后变化时，应独立保留凭据 ID。
+
+## 授权场次证据包
+
+一份多厅交错采集只应向驻场协作团队交付其获准场次。`pack` 从已受理的档案凭据生成自包含证据包，接收方用 `verify-package` 离线复验，不需要原采集、符号文件或档案目录。原档凭据 ID 与本次获准范围摘要通过已有的值守交接渠道人工确认；工具同时输出可供该渠道核对的交接凭条。
+
+```sh
+# 1) 发件人：写获准范围（场次 ID 列表 + 交接渠道/引用）
+cat > work/city-scope.json <<'JSON'
+{
+  "version": 1,
+  "sessions": ["city-matinee"],
+  "channel": "值守交接渠道",
+  "reference": "交接单号或值班记录"
+}
+JSON
+
+# 2) 发件人：从档案凭据打包，输出交接凭条
+node bin/projection.js pack --archive work/archive --id <receipt-id> \
+  --scope work/city-scope.json --out work/pkg-city \
+  --handover-out work/city-handover.json
+
+# 3) 接收方：只拿到包目录即可复验；三个锚点来自值守交接渠道
+node bin/projection.js verify-package --package work/pkg-city \
+  --expect-receipt <receipt-id> \
+  --expect-scope <scopeDigest> \
+  --expect-package <packageId> \
+  --receipt-out work/city-verification-receipt.json
+```
+
+`pack` 的标准输出与 `--handover-out` 凭条给出三个锚点：`sourceReceiptId`（档案凭据 ID，等于档案内收据字节的 SHA-256）、`scopeDigest`（包内 `scope.json` 字节的 SHA-256）、`packageId`（包内 `manifest.json` 字节的 SHA-256）。`verify-package` 不带 `--expect-*` 时仍完成全部包内核对并回显锚点，供与交接记录比对；给出期望值且不一致时，结论 `verified` 为 `false`、进程退出码为 1，并在 `checks` 中给出 `anchor-receipt-mismatch`、`anchor-scope-mismatch`、`anchor-package-mismatch`。验证收据写到 `--receipt-out`，作为接收方复验结论的可查依据。发件人侧另在 `<archive>/deliveries/<packageId>.json` 留交付台账，把包 ID、原档凭据、范围摘要和场次绑定；`deliveries --archive <dir>` 可列出。
+
+### 包内布局与核验内容
+
+| 路径 | 内容 |
+| --- | --- |
+| `manifest.json` | 格式版本、源档案对象摘要、范围摘要、全部文件与帧的 SHA-256、每帧来源偏移与解码记录、选择策略与计数；其字节摘要即 packageId |
+| `scope.json` | 获准场次 ID 及其地点、设备、时间窗与截止时间要素；范围字节摘要受 manifest 承诺 |
+| `basis/archive-receipt.json` | 原档收据原样副本（只有四个对象的摘要与长度，不含任何场次数据） |
+| `basis/symbols.json` | 与原档摘要逐字节一致的地址/符号映射 |
+| `basis/schedule.json` | 仅含获准场次的裁剪场次计划 |
+| `frames/<源偏移>.bin` | 来自原采集的 40 字节原始帧，文件名是其在原采集中的十进制字节偏移；每帧在 manifest 中登记 SHA-256、来源采集摘要、解码记录、用途与选择层 |
+| `gaps/` | 可归属到获准设备的损坏区域（如坏 CRC 帧原样 40 字节）与解码/重建缺陷摘要 |
+| `report/delivery-report.json` | 发件人基于原档重算的获准场次完整结论（含迟到、中断、证据与偏移），以及包内证据支持程度声明 |
+| `README.md` | 复验命令与支持边界说明 |
+
+复验依次检查：包文件树与台账完全一致（缺文件、多文件均报错）；每个文档与帧的 SHA-256、长度；每帧 `LUX1` 边界、版本与 IEEE CRC32，并把重新解码的记录与台账逐字段比对；嵌入收据的摘要链与 manifest 源对象一致，符号文件等于收据中的符号对象；范围文件摘要、范围场次与裁剪计划、计划要素三者一致；所有帧的设备都属于获准场次设备；最后把包内帧按来源偏移拼接，用同一套解码、时钟、装载、场次评估流水线重算，并把语义结论（处置、各里程碑状态/延迟、中断时长与原因、线索的设备/序号/地址/还原时间）与交付报告逐场对账，同时核对归档结论引用的每个来源偏移都在包内。
+
+因此接收方可以独立回到来源位置：帧台账给出原采集 SHA-256 与字节偏移，且包内帧字节与该位置一致；替换帧、删帧、注入文件、改 `scope.json`、改 manifest 或更改获准范围都会产生具名检查项；若对方整体重建包，则 packageId/scopeDigest 与交接渠道确认值不符。
+
+### 裁剪策略与隐私边界
+
+选择策略 `scoped-frame-selection/v1` 分三层，且只承认显式入选的帧：
+
+1. **core**：对每个获准场次，复用 `triage` 的确定性证据闭包——请求/画面/辅助声道/结束等样本、中断与提示帧，以及它们的装载映射、启动帧、时钟证词和覆盖区间端点；并补入交付报告引用的全部依赖偏移。
+2. **chain**：为承载 core（或缺口上下文）的规范重建运行补全连续性支撑——该运行内全部非动作帧（启动、时钟、装载、卸载、心跳）以及归属于获准场次的采样帧，使接收方可以用未修改的流水线重放。**归属于未授权场次的采样帧一律不入选**，即使它与获准场次在同一设备、同一运行、物理上紧邻另一场切换。允许为证明本场而保留时间窗前后的时钟/装载/心跳与边界上下文（包括同设备相邻切换附近的非动作帧），但不会交出其他场的动作记录，也不会交出整份原始采集。
+3. **gap**：对可按设备归属到获准设备的解码/重建缺陷（坏 CRC、序号缺口、时钟冲突等），保存损坏原始区域和邻近有效帧；无法归属到获准设备的缺陷不纳入。
+
+多厅场景按设备隔离：只授权 `city-matinee`（设备 1）的包不含任何设备 2（另一厅）帧，也不含 `hill-matinee` 及其场地名称等文本；只授权 `hill-matinee` 时对称。同时授权多个场次时，包内逐场给出结论。
+
+### 结论支持边界
+
+裁剪只证明入选证据覆盖到的事实。交付报告的 `statement` 对每个获准场次给出 `supportLevel`，复验会独立重算并核对该声明，夸大即报 `statement-mismatch`：
+
+- `full-reproduction`：仅用包内帧即可按同一流水线复现归档的语义结论，且归档引用的来源位置齐备——例如演练数据中 `city-matinee` 的画面迟到 5 ms、声道与恢复中断 22 ms（处置 `review`），以及 `hill-matinee` 的 `clear`，单厅包均达到该级别。
+- `observations-verified`：包内帧经哈希/CRC/来源核对可复查具体动作、时钟与装载证词，但裁剪集因序号缺口或覆盖链不完整而不能单独复现整场结论；此时只确认所列观测，**不能据此证明整个时间窗内没有过同类动作**，整场判定仍以原档凭据下的归档结论为准。
+- `gap-documented`：场次受损坏或缺口主导（如 `incomplete` 场景中城市厅坏帧导致 `insufficient`），包保留缺口位置、损坏区域与邻近帧，结论本身保持未定。
+- `evidence-incomplete`：交付引用的来源位置未齐备，复验不通过。
+
+包内结论只对 `scope.json` 列出的场次负责；未授权场次不出现在包中，包也不对其作任何结论。交接双方通过值守交接渠道确认原档凭据与获准范围后，接收方的复验收据与发件人台账分别构成两侧可查依据。

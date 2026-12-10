@@ -14,7 +14,7 @@ async function sources(directory) {
 }
 
 let count = 0;
-for (const directory of ['archive', 'bin', 'capture', 'reconstruct', 'screening', 'tests', 'tools']) {
+for (const directory of ['archive', 'bin', 'capture', 'delivery', 'reconstruct', 'screening', 'tests', 'tools']) {
   for (const file of await sources(directory)) {
     const checked = spawnSync(process.execPath, ['--check', file], { stdio: 'inherit' });
     if (checked.error) throw checked.error;
